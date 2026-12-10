@@ -67,4 +67,6 @@ The config file must still exist (it can be `{}`) when you use only environment 
 - `/unsloth-model` – refresh and pick an Unsloth model; loaded models are listed first
 - `/unsloth-refresh` – re-fetch the model list, then choose with `/model`
 
-If the server is unreachable at startup, Pi shows a warning; run `/unsloth-refresh` once it's up. Discovery is skipped with `--offline` or `PI_OFFLINE=1`.
+If the server is unreachable at startup, Pi shows a warning and keeps the last saved model list; run `/unsloth-refresh` once it's up. Discovery is skipped with `--offline` or `PI_OFFLINE=1`, which then uses that list.
+
+Pi does not persist models registered by an extension. This one keeps an offline cache at `~/.pi/agent/unsloth-models.json` (model fields only, no API key or base URL) so probes such as T3 Code, which start Pi with `--offline`, can still see the models from the last successful discovery.

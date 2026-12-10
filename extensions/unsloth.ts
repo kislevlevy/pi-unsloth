@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   getAgentDir,
@@ -26,6 +26,77 @@ function positive(value: unknown, fallback: number): number {
     : fallback;
 }
 
+const MODEL_CACHE_FILE = "unsloth-models.json";
+let modelCacheWrite = 0;
+
+function modelCachePath(): string {
+  return join(getAgentDir(), MODEL_CACHE_FILE);
+}
+
+function cacheRecord(model: ProviderChatModelConfig): ProviderChatModelConfig {
+  const record = { ...model } as ProviderChatModelConfig & {
+    apiKey?: unknown;
+    baseURL?: unknown;
+    baseUrl?: unknown;
+  };
+  delete record.apiKey;
+  delete record.baseURL;
+  delete record.baseUrl;
+  return record;
+}
+
+function isCachedModel(value: unknown): value is ProviderChatModelConfig {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const model = value as Record<string, unknown>;
+  if (typeof model.id !== "string" || !model.id.trim()) return false;
+  // Drop values that would make provider registration throw, and fill the
+  // fields list-models reads so a damaged cache cannot fail extension load.
+  if (!(positive(model.contextWindow, 0) > 0)) delete model.contextWindow;
+  if (!(positive(model.maxTokens, 0) > 0)) delete model.maxTokens;
+  delete model.apiKey;
+  delete model.baseURL;
+  delete model.baseUrl;
+  if (typeof model.name !== "string" || !model.name.trim()) model.name = model.id;
+  if (typeof model.reasoning !== "boolean") model.reasoning = false;
+  if (!Array.isArray(model.input)) model.input = ["text"];
+  if (!model.cost || typeof model.cost !== "object" || Array.isArray(model.cost)) {
+    model.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  }
+  return true;
+}
+
+async function loadModelCache(): Promise<ProviderChatModelConfig[]> {
+  try {
+    const parsed: unknown = JSON.parse(
+      await readFile(modelCachePath(), "utf8"),
+    );
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isCachedModel);
+  } catch {
+    return [];
+  }
+}
+
+async function saveModelCache(
+  entries: ProviderChatModelConfig[],
+): Promise<void> {
+  const directory = getAgentDir();
+  const temporary = join(
+    directory,
+    `.unsloth-models.${process.pid}.${Date.now()}.${++modelCacheWrite}.tmp`,
+  );
+  try {
+    await writeFile(
+      temporary,
+      `${JSON.stringify(entries.map(cacheRecord), null, 2)}\n`,
+      "utf8",
+    );
+    await rename(temporary, join(directory, MODEL_CACHE_FILE));
+  } catch {
+    await unlink(temporary).catch(() => {});
+  }
+}
+
 export default async function (pi: ExtensionAPI) {
   const configPath =
     process.env.UNSLOTH_CONFIG ?? join(getAgentDir(), "unsloth.json");
@@ -47,7 +118,7 @@ export default async function (pi: ExtensionAPI) {
   }
   if (!apiKey) throw new Error("Unsloth: configure apiKey or UNSLOTH_API_KEY.");
 
-  let models: ProviderChatModelConfig[] = [];
+  let models: ProviderChatModelConfig[] = await loadModelCache();
   let lastFetch = 0;
   let startupError: string | undefined;
   const discoveryTimeoutMs = positive(
@@ -87,6 +158,7 @@ export default async function (pi: ExtensionAPI) {
       throw new Error("Unsloth: /models must return a data array.");
     const seen = new Set<string>();
     const next: ProviderChatModelConfig[] = [];
+    const cached: ProviderChatModelConfig[] = [];
     for (const item of payload.data) {
       if (
         !item ||
@@ -122,20 +194,26 @@ export default async function (pi: ExtensionAPI) {
         (typeof item.name === "string" && item.name.trim()
           ? item.name
           : item.id);
-      next.push({
+      const stable: ProviderChatModelConfig = {
         reasoning: false,
         input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow,
         maxTokens,
         ...override,
-        name: item.loaded === true ? `[loaded] ${displayName}` : displayName,
+        name: displayName,
         id: item.id,
+      };
+      cached.push(stable);
+      next.push({
+        ...stable,
+        name: item.loaded === true ? `[loaded] ${displayName}` : displayName,
       });
     }
     if (payload.data.length && !next.length)
       throw new Error("Unsloth: /models contained no valid model IDs.");
     models = next;
+    await saveModelCache(cached);
     lastFetch = Date.now();
     startupError = undefined;
     return models;
